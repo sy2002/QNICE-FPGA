@@ -83,6 +83,27 @@ List of changes:
 Improved robustness
 -------------------
 
+* FAT32: A directory whose last cluster is completely used has no end entry
+  (first byte 0x00). FAT32$DIR_LIST read past it, and FAT32$READ_FDH took
+  the end-of-chain mark of the FAT as the next cluster: the SD card was asked
+  for a sector far beyond its end (MiSTer2MEGA65 file browser: "Unknown error
+  while trying to browse. Error code: 2704"). Now FAT32$READ_FDH ignores the
+  reserved upper 4 bits of a FAT entry, returns FAT32$EOF at the end of the
+  chain and FAT32$ERR_ILLEGAL_CLUS for the entries 0, 1 and 0x0FFFFFF7 (bad
+  cluster), and the handle stays at its end, so that further calls return the
+  same result. FAT32$DIR_LIST treats the end of the chain as the end of the
+  directory, and FAT32$FILE_SEEK to exactly the end of a file whose size is a
+  multiple of the cluster size returns OK. A file whose cluster chain is
+  shorter than its size (corrupt file system) is no longer read as a silently
+  truncated file: reading, writing and seeking behind the end of its chain
+  return FAT32$ERR_ILLEGAL_CLUS. A broken sequence of long-name records no
+  longer corrupts the stack of FAT32$DIR_LIST (it returned to a wrong
+  address), and a file whose long name lacks its last records is listed with
+  its short name instead of being left out. The emulator now reports SD card
+  errors like the hardware (and can log every block access), and the
+  regression test test_programs/fat32_chain.py covers all of this at 1 to 64
+  sectors per cluster (QNICE-FPGA issue #204, MiSTer2MEGA65 issue #84).
+
 * FAT32$RW_SIC: Reject a sector address if either upper word of the 64-bit
   calculation is nonzero. The previous check could pass a truncated 32-bit
   address to the disk device (MiSTer2MEGA65 issue #51). Also preserve the device
