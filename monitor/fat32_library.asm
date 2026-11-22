@@ -522,6 +522,10 @@ _F32_DO_END     DECRB
 ;*             0, if the current entry is not valid and therefore the end
 ;*             of the directory has been reached (R11 is 0 in such a case)
 ;*         R11 0, if OK, otherwise error code
+;*
+;* A directory ends with an entry whose first byte is 0x00 or, if its last
+;* cluster is completely used, with the end of its cluster chain. Both are a
+;* regular end of the directory (R10 = 0, R11 = 0).
 ;*****************************************************************************
 ;
 FAT32$DIR_LIST  INCRB                               ; if referenced in
@@ -546,8 +550,11 @@ _F32_DLST_SKIP  XOR     R9, R9                      ; R9 = 0: standard op.
                 RSUB    FAT32$READ_FDH, 1
                 CMP     R9, 0
                 RBRA    _F32_DLST_C1, Z
-                MOVE    0, R10
-                MOVE    R9, R11                
+                MOVE    0, R10                      ; no valid entry
+                MOVE    R9, R11                     ; R11 = error code
+                CMP     FAT32$EOF, R11              ; end of cluster chain?
+                RBRA    _F32_DLST_END, !Z           ; no: return the error
+                MOVE    0, R11                      ; yes: end of directory
                 RBRA    _F32_DLST_END, 1
 
                 ; read the first byte (byte #0)
@@ -621,14 +628,14 @@ _F32_DLST_LN1   MOVE    R0, R8
                 AND     R12, R10                    ; remove start flag
                 CMP     R10, R6                     ; record cntr = cur. rec.?
                 RBRA    _F32_DLST_LN1B, Z           ; yes: go on
-                RBRA    _F32_DLST_DS, !Z            ; no: skip until short nm.
+                RBRA    _F32_DLST_LNS, 1            ; no: skip until short nm.
 _F32_DLST_LN1B  ADD     FAT32$FE_LE_CHKSUM, R9      ; read checksum
                 RSUB    FAT32$READ_B, 1
                 CMP     R6, R7                      ; first checksum?
                 RBRA    _F32_DLST_LN2, !Z           ; no
                 MOVE    R10, R11                    ; R11: checksum
 _F32_DLST_LN2   CMP     R10, R11                    ; checksum OK?
-                RBRA    _F32_DLST_DS, !Z            ; no: skip until short nm.
+                RBRA    _F32_DLST_LNS, !Z           ; no: skip until short nm.
 
                 ; long name: retrieve the long file name that is stored at
                 ; various offsets within the 32byte record and store it on the
@@ -696,7 +703,29 @@ _F32_DLST_LN5   RSUB    FAT32$READ_B, 1
                 ADD     R10, SP                     ; restore stack pointer
                 MOVE    0, R10                      ; return invalid entry
                 MOVE    R12, R11                    ; return error code
+                CMP     FAT32$EOF, R11              ; end of cluster chain?
+                RBRA    _F32_DLST_END, !Z           ; no: return the error
+                MOVE    0, R11                      ; yes: end of directory
                 RBRA    _F32_DLST_END, 1
+
+                ; long name: the sequence of records is broken (wrong record
+                ; counter or checksum), so the long name is dropped; the
+                ; (R7 - R6) records that are already stored on the stack need
+                ; to be released, otherwise the stack pointer is wrong when
+                ; the function returns
+                ;
+                ; if the first record of the sequence is the broken one, then
+                ; it is skipped; otherwise the current entry did not start the
+                ; sequence and is examined again from scratch, because it can
+                ; be the short name of the file (some long name records are
+                ; missing) or the first record of the next long name
+_F32_DLST_LNS   MOVE    R7, R8
+                SUB     R6, R8                      ; R8 = records on stack
+                RBRA    _F32_DLST_DS, Z             ; none: skip the entry
+_F32_DLST_LNS1  ADD     13, SP                      ; release one record
+                SUB     1, R8
+                RBRA    _F32_DLST_LNS1, !Z
+                RBRA    _F32_DLST_C1, 1             ; examine the entry again
 
 _F32_DLST_LN6   SUB     1, R6                       ; next record
                 RBRA    _F32_DLST_LN1, !Z
@@ -1197,9 +1226,17 @@ FAT32$FILE_RWB  INCRB
 _F32_FRB_START  XOR     R9, R9                      ; R9 = 0: standard op.
                 RSUB    FAT32$READ_FDH, 1
                 MOVE    R9, R10                     ; R10 is the return value
-                RBRA    _F32_FRB_RET, !Z            ; return on error
+                RBRA    _F32_FRB_C1, Z              ; no error
 
-                MOVE    R8, R7                      ; save original R8
+                ; the access position is below the file size (see above), so
+                ; the end of the cluster chain means that the chain is too
+                ; short for the size of the file (corrupt file system)
+                CMP     FAT32$EOF, R10              ; end of cluster chain?
+                RBRA    _F32_FRB_RET, !Z            ; no: return the error
+                MOVE    FAT32$ERR_ILLEGAL_CLUS, R10
+                RBRA    _F32_FRB_RET, 1
+
+_F32_FRB_C1     MOVE    R8, R7                      ; save original R8
                 ADD     FAT32$FDH_DEVICE, R8
                 MOVE    @R8, R8                     ; retrieve device handle
                 MOVE    R7, R9
@@ -1402,7 +1439,35 @@ _F32_FS_IPUSH   SUB     1, R4                       ; 32bit sub 1 from R5|R4
                 RSUB    FAT32$READ_FDH, 1
                 CMP     0, R9                       ; error?
                 RBRA    _F32_FS_IPUSH2, Z           ; no: continue
-                RBRA    _F32_FS_RET, 1              ; yes: quit
+
+                ; the end of the cluster chain on the last push with a modulo
+                ; of 0 is legal: the seek position is the end of a file whose
+                ; size is a multiple of the cluster size; FAT32$READ_FDH left
+                ; the handle at the end of the last sector, and there is
+                ; nothing to read there
+                CMP     FAT32$EOF, R9               ; end of cluster chain?
+                RBRA    _F32_FS_RET, !Z             ; no: quit with the error
+                CMP     0, R4                       ; last push?
+                RBRA    _F32_FS_SHORT, !Z           ; no: chain too short
+                CMP     0, R5
+                RBRA    _F32_FS_SHORT, !Z
+                CMP     0, R10                      ; modulo 0?
+                RBRA    _F32_FS_SHORT, !Z           ; no: chain too short
+                MOVE    R0, R6                      ; access position = size
+                ADD     FAT32$FDH_ACCESS_LO, R6
+                MOVE    R0, R7
+                ADD     FAT32$FDH_ACCESS_HI, R7
+                ADD     FAT32$SECTOR_SIZE, @R6
+                ADDC    0, @R7
+                XOR     R9, R9                      ; R9 = 0: OK
+                RBRA    _F32_FS_RET, 1
+
+                ; the seek position is within the file size, but behind the
+                ; end of the cluster chain: the chain is too short for the
+                ; size of the file (corrupt file system)
+_F32_FS_SHORT   MOVE    FAT32$ERR_ILLEGAL_CLUS, R9
+                RBRA    _F32_FS_RET, 1
+
 _F32_FS_IPUSH2  MOVE    R0, R6                      ; 32bit add the amount ..
                 ADD     FAT32$FDH_ACCESS_LO, R6     ; .. of read bytes to ..
                 MOVE    R0, R7                      ; .. the file handle
@@ -2003,10 +2068,17 @@ _F32_CDROOT     MOVE    R0, R6
 ;* Writing to the physical medium is performed by flushing the sector buffer
 ;* at the right moments.
 ;*
+;* At the end of the cluster chain, the function returns FAT32$EOF and leaves
+;* the FDH at the end of the last sector of its last cluster, so that every
+;* further call returns FAT32$EOF again. An entry of the FAT that cannot be
+;* part of a chain (0, 1 or the bad cluster mark) is handled the same way, but
+;* with FAT32$ERR_ILLEGAL_CLUS.
+;*
 ;* INPUT:  R8: FDH
 ;*         R9: 0=standard operation / 1=seek-mode (do not read data)
 ;* OUTPUT: R8: FDH
-;*         R9: 0, if OK, otherwise error code
+;*         R9: 0, if OK, FAT32$EOF at the end of the cluster chain,
+;*             otherwise error code
 ;*****************************************************************************
 ;
 FAT32$READ_FDH  INCRB
@@ -2208,7 +2280,52 @@ _F32_RFDH_INCC4 MOVE    R0, R8                      ; R8 = device handle
                 MOVE    R12, R9                     ; R9 = index, 32bit, so 
                 SHL     2, R9                       ; multiply by 4 to get it
                 RSUB    FAT32$READ_DW, 1            ; pointer in R11|R10
-                MOVE    R1, R2
+
+                ; check the entry of the FAT: the upper 4 bits are reserved
+                ; and need to be ignored; 0x0FFFFFF8 .. 0x0FFFFFFF marks the
+                ; end of the cluster chain (a directory whose last cluster is
+                ; completely used has no end entry, so FAT32$DIR_LIST relies
+                ; on this); 0, 1 and 0x0FFFFFF7 (bad cluster) cannot be part
+                ; of a chain
+                AND     0x0FFF, R11                 ; ignore reserved bits
+                CMP     0, R11                      ; cluster < 0x00010000?
+                RBRA    _F32_RFDH_INCC5, !Z         ; no
+                CMP     2, R10                      ; cluster 0 or 1?
+                RBRA    _F32_RFDH_ILLC, N           ; yes: illegal
+                RBRA    _F32_RFDH_INCC6, 1          ; no: regular cluster
+_F32_RFDH_INCC5 CMP     0x0FFF, R11                 ; cluster >= 0x0FFF0000?
+                RBRA    _F32_RFDH_INCC6, !Z         ; no: regular cluster
+                CMP     0xFFF8, R10                 ; 0xFFF8 > R10?
+                RBRA    _F32_RFDH_INCC7, N          ; yes: not the end
+                MOVE    FAT32$EOF, R9               ; end of the chain
+                RBRA    _F32_RFDH_PARK, 1
+_F32_RFDH_INCC7 CMP     0xFFF7, R10                 ; bad cluster?
+                RBRA    _F32_RFDH_INCC6, !Z         ; no: regular cluster
+_F32_RFDH_ILLC  MOVE    FAT32$ERR_ILLEGAL_CLUS, R9
+
+                ; end of the chain or illegal entry: leave the FDH at the end
+                ; of the last sector of its last cluster (the cluster in the
+                ; FDH is still the last one), so that every further call
+                ; returns the same result instead of reading on; the hardware
+                ; buffer holds a sector of the FAT now, so nobody owns it any
+                ; more (the data of this FDH was already written back above,
+                ; when the sector was increased)
+_F32_RFDH_PARK  MOVE    R0, R2                      ; sector = last sector
+                ADD     FAT32$DEV_SECT_PER_CLUS, R2
+                MOVE    @R2, R2
+                SUB     1, R2
+                MOVE    R1, R3
+                ADD     FAT32$FDH_SECTOR, R3
+                MOVE    R2, @R3
+                MOVE    R1, R3                      ; index = end of sector
+                ADD     FAT32$FDH_INDEX, R3
+                MOVE    FAT32$SECTOR_SIZE, @R3
+                MOVE    R0, R3                      ; release the buffer
+                ADD     FAT32$DEV_BUFFERED_FDH, R3
+                MOVE    0, @R3
+                RBRA    _F32_RFDH_END, 1
+
+_F32_RFDH_INCC6 MOVE    R1, R2
                 ADD     FAT32$FDH_CLUSTER_LO, R2
                 MOVE    R10, @R2                    ; store cluster low word
                 MOVE    R1, R2
