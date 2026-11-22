@@ -59,6 +59,16 @@ Things to know when scripting the emulator:
   Linux, `subprocess(..., timeout=...)` in Python on macOS); the emulator
   dies cleanly on SIGTERM.
 
+SD card image (`-a <image>`):
+
+* A read or a write of a block at or beyond the end of the image fails like
+  on the hardware: the error bit of the CSR is set, the error register
+  holds `0x2704` (read) or `0x4E01` (write), and the controller ignores
+  further reads and writes until the reset command. Details: `sd.c`.
+* If the environment variable `QNICE_SD_LOG` names a file, every block
+  command is appended to it as a line such as `R 00000820` or
+  `RERR 80000C0A`, so a test can check which sectors a program touched.
+
 Getting Started
 ---------------
 
